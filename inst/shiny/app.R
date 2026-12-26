@@ -55,6 +55,27 @@ if (!is.null(app_dir)) {
           "Run the app from the package root directory.")
 }
 
+.gsmr_mccv_socket_worker <- function(fold, progress_file) {
+  worker_params <- get(".gsmr_mccv_worker_params", envir = .GlobalEnv,
+                       inherits = FALSE)
+  fold_fun <- gsmR::mccv_run_fold
+  arguments <- worker_params$arguments
+  if (!"sampling" %in% names(formals(fold_fun))) {
+    if (!is.null(arguments$sampling) && !identical(arguments$sampling, "none")) {
+      stop("The loaded gsmR worker does not support MCCV sampling options.")
+    }
+    arguments$sampling <- NULL
+  }
+  do.call(
+    fold_fun,
+    c(
+      list(dataset = worker_params$dataset, fold = fold),
+      arguments,
+      list(progress_file = progress_file)
+    )
+  )
+}
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Discover example datasets (repo-level example_*_files/ + bundled toy data)
 # ══════════════════════════════════════════════════════════════════════════════
@@ -2116,6 +2137,11 @@ server <- function(input, output, session) {
     summary_open = FALSE, # keep the completion banner on screen until dismissed
     last_summary = NULL # snapshot shown in the persistent "done" banner
   )
+  stop_mccv_cluster <- function() {
+    cl <- isolate(mc$cluster)
+    mc$cluster <- NULL
+    if (!is.null(cl)) parallel::stopCluster(cl)
+  }
 
   # G-tab BRIDGE run: cancellable background job (mirrors the MCCV scheduler).
   gbr <- reactiveValues(active = FALSE, job = NULL, t0 = NULL, tick = 0)
@@ -2351,6 +2377,16 @@ server <- function(input, output, session) {
         rep[["after_missing"]], rep[["after_lowexpr"]], rep[["after_variance"]]
       )
     )
+  })
+
+  session$onSessionEnded(function() {
+    if (!is.null(isolate(mc$cluster))) {
+      tryCatch(
+        stop_mccv_cluster(),
+        error = function(e) warning("Could not stop MCCV worker cluster: ",
+                                    conditionMessage(e), call. = FALSE)
+      )
+    }
   })
 
   # Load a selected example expression dataset (bundled toy or a repo GDS file).
@@ -3170,113 +3206,21 @@ server <- function(input, output, session) {
           rv$prescore_groups <- NULL   # preview pre-scoring no longer applies
         }
 
-          n <- length(candidates)
-          rv$score_summary <- list(
-            mode = "single",
-            dataset_name = rv$dataset_name %||% "dataset",
-            modeling = sprintf("accumulative top-1..%d (best k = %d)", K, best_k),
-            best_k = best_k,
-            gene_shaving = if (isTRUE(input$shave_genes)) {
-              if (identical(input$shave_method, "topk")) {
-                sprintf("Welch t-test, top-%d genes (%d kept)", input$shave_k %||% 100L, n_shaved)
-              } else {
-                sprintf("Welch t-test + BH FDR %.3g (%d genes kept)", input$fdr_alpha, n_shaved)
-              }
-            } else {
-              "off"
-            },
-            scope = if (scope_all) {
-              "All groups (pre-score filter skipped)"
-            } else if (auto_prescored) {
-              "Top pre-scored groups (auto, on the fly)"
-            } else {
-              "Top pre-scored groups"
-            },
-            classifier = classifier_label(input$score_method),
-            params = format_params(score_args),
-            ranking = "group classifier score (train-only)",
-            n_candidates = n,
-            n_groups_scored = K,
-            n_features = length(final_model$features),
-            prescore_method = if (scope_all) "skipped" else input$prescore_method,
-            prescore_top_percent = input$top_percent,
-            prescore_q_threshold = if (!scope_all && identical(input$prescore_method, "zscore")) {
-              sprintf("q < %s", input$prescore_q_threshold %||% "0.05")
-            } else {
-              NA_character_
-            },
-            seed = input$score_seed,
-            dataset = sprintf(
-              "%d samples x %d genes",
-              rv$dataset$params$n_samples, rv$dataset$params$n_genes
-            )
-          )
-          rv$time_score <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
-          showNotification(
-            sprintf(
-              "✅ Accumulative top-1..%d done (best k = %d) in %s!",
-              K, best_k, format_duration(rv$time_score)
-            ),
-            type = "message"
-          )
+        # Candidate groups: all groups, or the pre-scored top set (auto if needed).
+        scope_all <- identical(input$score_scope, "all")
+        auto_prescored <- FALSE
+        if (scope_all) {
+          candidates <- ds_run$groups
         } else {
-          # ── PARALLEL MULTI-FOLD MCCV ────────────────────────────────────────
-          m_method <- if (input$model_method == "same") input$score_method else input$model_method
-          # Determine modeling arguments
-          model_args <- list()
-          if (m_method == "rf") {
-            model_args <- list(ntree = input$rf_ntree)
-          } else if (m_method == "svm") {
-            model_args <- list(kernel = input$svm_kernel, cost = input$svm_cost, gamma = input$svm_gamma)
-          } else if (m_method == "knn") {
-            model_args <- list(k = input$knn_k)
-          } else if (m_method == "xgb") {
-            model_args <- list(nrounds = 100)
-          } else if (m_method %in% c("mlp", "gnn")) {
-            model_args <- build_nn_args(input, m_method)
+          candidates <- rv$prescore_groups
+          if (is.null(candidates)) {
+            candidates <- pre_score_groups(ds_run, rv$train_idx,
+              method = input$prescore_method,
+              top_percent = input$top_percent,
+              q_threshold = as.numeric(input$prescore_q_threshold %||% 0.05)
+            )
+            auto_prescored <- TRUE
           }
-
-          # Scope: "all" groups => keep 100% in each fold's pre-scoring (no filter).
-          scope_all <- identical(input$score_scope, "all")
-          fold_top_pct <- if (scope_all) 100 else input$top_percent
-          mc$scope_all <- scope_all
-          # Hand off to the batched worker so the panel fills live, fold by fold.
-          mc$params <- list(
-            dataset = rv$dataset, train_ratio = input$mccv_train_ratio,
-            pre_score_method = input$prescore_method,
-            pre_score_top_percent = fold_top_pct,
-            pre_score_q_threshold = as.numeric(input$prescore_q_threshold %||% 0.05),
-            score_method = input$score_method, model_method = m_method,
-            score_args = score_args, model_args = model_args,
-            top_n = input$n_top_groups, shave = isTRUE(input$shave_genes),
-            fdr_alpha = input$fdr_alpha,
-            shave_method = input$shave_method %||% "fdr",
-            shave_k = input$shave_k %||% 100,
-            normalize = isTRUE(input$normalize_z),
-            seed = input$score_seed
-          )
-          mc$n <- input$mccv_iterations
-          mc$cores <- input$mccv_cores
-          mc$done <- 0
-          mc$folds <- vector("list", mc$n)
-          mc$tick <- 0
-          mc$primed <- FALSE # first worker tick only paints the live panel
-          mc$t0 <- Sys.time()
-          mc$active <- TRUE
-          # Scheduler state: queue every fold, nothing running yet.
-          mc$running <- list()
-          mc$queue <- seq_len(mc$n)
-          mc$started <- 0
-          mc$fold_started <- list()
-          mc$summary_open <- FALSE
-          mc$last_summary <- NULL
-          # Per-fold live-progress files written by the forked workers.
-          mc$progress_dir <- tempfile("gsm_mccv_")
-          dir.create(mc$progress_dir, showWarnings = FALSE)
-          showNotification(sprintf(
-            "🚀 Starting Parallel MCCV: %d folds on %d core(s)…",
-            mc$n, mc$cores
-          ), type = "message", duration = 5)
         }
 
         results <- list()
@@ -3353,6 +3297,7 @@ server <- function(input, output, session) {
         rv$score_summary <- list(
           mode = "single",
           dataset_name = rv$dataset_name %||% "dataset",
+          grouping_file = rv$grouping_file %||% "Not specified",
           modeling = sprintf("accumulative top-1..%d (best k = %d)", K, best_k),
           best_k = best_k,
           gene_shaving = if (isTRUE(input$shave_genes))
@@ -3372,6 +3317,11 @@ server <- function(input, output, session) {
           n_features = length(final_model$features),
           prescore_method = if (scope_all) "skipped" else input$prescore_method,
           prescore_top_percent = input$top_percent,
+          prescore_q_threshold = if (!scope_all && identical(input$prescore_method, "zscore")) {
+            sprintf("q < %s", input$prescore_q_threshold %||% "0.05")
+          } else {
+            NA_character_
+          },
           seed = input$score_seed,
           dataset = sprintf("%d samples x %d genes",
                             rv$dataset$params$n_samples, rv$dataset$params$n_genes)
@@ -3410,6 +3360,7 @@ server <- function(input, output, session) {
           dataset = rv$dataset, train_ratio = input$mccv_train_ratio,
           pre_score_method = input$prescore_method,
           pre_score_top_percent = fold_top_pct,
+          pre_score_q_threshold = as.numeric(input$prescore_q_threshold %||% 0.05),
           score_method = input$score_method, model_method = m_method,
           score_args = score_args, model_args = model_args,
           top_n = input$n_top_groups, shave = isTRUE(input$shave_genes),
@@ -3417,7 +3368,8 @@ server <- function(input, output, session) {
           shave_method = input$shave_method %||% "fdr",
           shave_k = input$shave_k %||% 100,
           normalize = isTRUE(input$normalize_z),
-          seed = input$score_seed
+          seed = input$score_seed,
+          sampling = input$sampling_strategy %||% "none"
         )
         mc$n      <- input$mccv_iterations
         mc$cores  <- input$mccv_cores
@@ -3430,11 +3382,12 @@ server <- function(input, output, session) {
         # Scheduler state: queue every fold, nothing running yet.
         mc$running      <- list()
         mc$queue        <- seq_len(mc$n)
+        mc$cluster      <- NULL
         mc$started      <- 0
         mc$fold_started <- list()
         mc$summary_open <- FALSE
         mc$last_summary <- NULL
-        # Per-fold live-progress files written by the forked workers.
+        # Per-fold live-progress files written by the fold workers.
         mc$progress_dir <- tempfile("gsm_mccv_")
         dir.create(mc$progress_dir, showWarnings = FALSE)
         showNotification(sprintf("🚀 Starting Parallel MCCV: %d folds on %d core(s)…",
@@ -3450,7 +3403,7 @@ server <- function(input, output, session) {
   observe({
     req(mc$active)
     # First tick: do NO heavy work \u2014 just yield so Shiny paints the live
-    # "running" panel before the (blocking) parallel batch starts.
+    # "running" panel before starting the worker pool.
     if (!isTRUE(isolate(mc$primed))) {
       isolate(mc$primed <- TRUE)
       invalidateLater(60)
@@ -3459,26 +3412,51 @@ server <- function(input, output, session) {
     err <- tryCatch(
       {
         isolate({
-          # 1) Reap folds whose forked worker has finished — non-blocking, so the
-          #    Shiny loop stays responsive and the live panel keeps repainting
-          #    while the remaining folds keep running on their cores.
+          # 1) Reap finished fold workers without blocking the Shiny loop.
           if (length(mc$running) > 0) {
             running <- mc$running
             folds <- mc$folds
             done <- mc$done
             finished <- character(0)
-            for (k in names(running)) {
-              got <- parallel::mccollect(running[[k]], wait = FALSE, timeout = 0)
-              if (!is.null(got)) {
+            if (.Platform$OS.type == "windows") {
+              workers <- unlist(running, use.names = FALSE)
+              ready <- socketSelect(
+                lapply(workers, function(i) mc$cluster[[i]]$con),
+                timeout = 0
+              )
+              for (j in which(ready)) {
+                k <- names(running)[j]
                 idx <- as.integer(k)
-                val <- got[[1]]
-                folds[[idx]] <- if (is.null(val) || inherits(val, "try-error")) {
-                  list(fold = idx, status = "error", error_message = "Fold worker crashed")
+                val <- tryCatch(
+                  parallel:::recvResult(mc$cluster[[running[[k]]]]),
+                  error = function(e) structure(conditionMessage(e), class = "try-error")
+                )
+                folds[[idx]] <- if (inherits(val, "try-error") || is.null(val)) {
+                  list(
+                    fold = idx, status = "error",
+                    error_message = if (inherits(val, "try-error")) as.character(val) else
+                      "Fold worker returned no result"
+                  )
                 } else {
                   val
                 }
                 finished <- c(finished, k)
                 done <- done + 1L
+              }
+            } else {
+              for (k in names(running)) {
+                got <- parallel::mccollect(running[[k]], wait = FALSE, timeout = 0)
+                if (!is.null(got)) {
+                  idx <- as.integer(k)
+                  val <- got[[1]]
+                  folds[[idx]] <- if (is.null(val) || inherits(val, "try-error")) {
+                    list(fold = idx, status = "error", error_message = "Fold worker crashed")
+                  } else {
+                    val
+                  }
+                  finished <- c(finished, k)
+                  done <- done + 1L
+                }
               }
             }
             if (length(finished) > 0) {
@@ -3497,6 +3475,7 @@ server <- function(input, output, session) {
         ok <- Filter(function(r) !is.null(r) && r$status == "success", results)
         n_failed <- length(results) - length(ok)
         if (length(ok) == 0) {
+          stop_mccv_cluster()
           mc$active <- FALSE
           # Collect error messages from failed folds
           err_msgs <- unique(vapply(results, function(r) {
@@ -3544,6 +3523,7 @@ server <- function(input, output, session) {
           } else "off",
           best_k = best_k_mode,
           dataset_name = rv$dataset_name %||% "dataset",
+          grouping_file = rv$grouping_file %||% "Not specified",
           scope = if (isTRUE(mc$scope_all)) "All groups (pre-score keeps 100%/fold)"
                   else "Top pre-scored groups",
           classifier = classifier_label(p$score_method),
@@ -3554,6 +3534,13 @@ server <- function(input, output, session) {
           n_folds_ok = length(ok),
           cores = mc$cores,
           train_ratio = p$train_ratio,
+          sampling_strategy = sampling_label(p$sampling %||% "none"),
+          train_size_per_fold = {
+            nb <- vapply(ok, function(r) as.numeric(r$sampling$n_train_before %||% NA), numeric(1))
+            na <- vapply(ok, function(r) as.numeric(r$sampling$n_train_after %||% NA), numeric(1))
+            sprintf("%.1f before -> %.1f after undersampling (test set untouched)",
+                    mean(nb, na.rm = TRUE), mean(na, na.rm = TRUE))
+          },
           prescore_method = p$pre_score_method,
           prescore_top_percent = p$pre_score_top_percent,
           groups_per_fold = round(mean(groups_per_fold, na.rm = TRUE), 1),
@@ -3576,18 +3563,84 @@ server <- function(input, output, session) {
           metrics = mc_metrics)
         mc$summary_open <- TRUE
         mc$active <- FALSE
+        stop_mccv_cluster()
         showNotification(sprintf("\u2705 Parallel MCCV finished %d/%d folds in %s!",
                                  length(ok), mc$n, format_duration(rv$time_score)),
                          type = "message")
         return()
       }
 
-          # 3) Keep the core budget full: launch queued folds as background forks
-          #    until `cores` are in flight. Each fold is independently seeded
-          #    (seed + fold in mccv_run_fold), so parallel == sequential results.
+          # 3) Keep the core budget full with background workers.
           p <- mc$params
           cores <- max(1L, as.integer(mc$cores %||% 1L))
-          if (length(mc$queue) > 0 && .Platform$OS.type != "windows") {
+          if (.Platform$OS.type == "windows") {
+            if (is.null(mc$cluster)) {
+              cl <- parallel::makeCluster(cores)
+              mc$cluster <- cl
+              parallel::clusterCall(cl, function(path) {
+                if (is.null(path) || !nzchar(path)) {
+                  library(gsmR)
+                } else {
+                  if (!requireNamespace("pkgload", quietly = TRUE)) {
+                    stop("Package 'pkgload' is required to initialize development workers.")
+                  }
+                  pkgload::load_all(path, quiet = TRUE)
+                }
+                NULL
+              }, app_dir)
+              worker_params <- list(
+                dataset = p$dataset,
+                arguments = list(
+                  train_ratio = p$train_ratio,
+                  pre_score_method = p$pre_score_method,
+                  pre_score_top_percent = p$pre_score_top_percent,
+                  pre_score_q_threshold = p$pre_score_q_threshold %||% 0.05,
+                  score_method = p$score_method,
+                  model_method = p$model_method,
+                  score_args = p$score_args,
+                  model_args = p$model_args,
+                  top_n = p$top_n %||% 10,
+                  shave = p$shave %||% TRUE,
+                  fdr_alpha = p$fdr_alpha %||% 0.05,
+                  shave_method = p$shave_method %||% "fdr",
+                  shave_k = p$shave_k %||% 100,
+                  normalize = p$normalize %||% FALSE,
+                  seed = p$seed,
+                  sampling = p$sampling %||% "none"
+                )
+              )
+              parallel::clusterCall(cl, function(params, worker_fun) {
+                assign(".gsmr_mccv_worker_params", params, envir = .GlobalEnv)
+                assign(".gsmr_mccv_socket_worker", worker_fun, envir = .GlobalEnv)
+                NULL
+              }, worker_params, .gsmr_mccv_socket_worker)
+            }
+            if (length(mc$queue) > 0) {
+              running <- mc$running
+              queue <- mc$queue
+              started <- mc$fold_started
+              workers <- setdiff(seq_along(mc$cluster),
+                                 as.integer(unlist(running, use.names = FALSE)))
+              while (length(workers) > 0 && length(queue) > 0) {
+                worker <- workers[1]
+                workers <- workers[-1]
+                idx <- queue[1]
+                queue <- queue[-1]
+                pf <- file.path(mc$progress_dir, paste0("fold_", idx, ".txt"))
+                parallel:::sendCall(
+                  mc$cluster[[worker]], .gsmr_mccv_socket_worker,
+                  list(idx, pf), tag = idx
+                )
+                running[[as.character(idx)]] <- worker
+                started[[as.character(idx)]] <-
+                  as.numeric(difftime(Sys.time(), mc$t0, units = "secs"))
+              }
+              mc$running <- running
+              mc$queue <- queue
+              mc$fold_started <- started
+              mc$started <- mc$n - length(queue)
+            }
+          } else if (length(mc$queue) > 0) {
             running <- mc$running
             queue <- mc$queue
             started <- mc$fold_started
@@ -3613,6 +3666,7 @@ server <- function(input, output, session) {
                     shave_method = p$shave_method %||% "fdr", shave_k = p$shave_k %||% 100,
                     normalize = p$normalize %||% FALSE,
                     seed = p$seed,
+                    sampling = p$sampling %||% "none",
                     progress_file = pf
                   ),
                   error = function(e) {
@@ -3632,42 +3686,6 @@ server <- function(input, output, session) {
             mc$queue <- queue
             mc$fold_started <- started
             mc$started <- mc$n - length(queue)
-          } else if (length(mc$queue) > 0) {
-            # No fork available (Windows): run one fold synchronously per tick.
-            idx <- mc$queue[1]
-            mc$queue <- mc$queue[-1]
-            mc$started <- mc$n - length(mc$queue)
-            fr <- tryCatch(
-              mccv_run_fold(
-                p$dataset, idx,
-                train_ratio = p$train_ratio,
-                pre_score_method = p$pre_score_method,
-                pre_score_top_percent = p$pre_score_top_percent,
-                pre_score_q_threshold = p$pre_score_q_threshold %||% 0.05,
-                score_method = p$score_method, model_method = p$model_method,
-                score_args = p$score_args, model_args = p$model_args,
-                top_n = p$top_n %||% 10, shave = p$shave %||% TRUE,
-                fdr_alpha = p$fdr_alpha %||% 0.05,
-                shave_method = p$shave_method %||% "fdr", shave_k = p$shave_k %||% 100,
-                normalize = p$normalize %||% FALSE,
-                seed = p$seed,
-                progress_file = file.path(
-                  mc$progress_dir,
-                  paste0("fold_", idx, ".txt")
-                )
-              ),
-              error = function(e) {
-                list(
-                  fold = idx, status = "error",
-                  error_message = conditionMessage(e)
-                )
-              }
-            )
-            folds <- mc$folds
-            folds[[idx]] <- fr
-            mc$folds <- folds
-            mc$done <- mc$done + 1L
-            mc$tick <- mc$tick + 1
           }
           NULL
         })
@@ -3677,6 +3695,11 @@ server <- function(input, output, session) {
 
     # On any unexpected error, stop cleanly so the button isn't dead-locked.
     if (!is.null(err)) {
+      tryCatch(
+        stop_mccv_cluster(),
+        error = function(e) warning("Could not stop MCCV worker cluster: ",
+                                    conditionMessage(e), call. = FALSE)
+      )
       mc$active <- FALSE
       showNotification(paste("⛔ MCCV stopped:", err), type = "error", duration = 12)
       return()
@@ -3690,16 +3713,26 @@ server <- function(input, output, session) {
     if (!isTRUE(mc$active)) {
       return()
     }
-    # Terminate the forked fold workers still running on their cores.
-    for (job in mc$running) {
-      pid <- tryCatch(job$pid, error = function(e) NULL)
-      if (!is.null(pid)) {
-        tryCatch(tools::pskill(pid, tools::SIGKILL), error = function(e) NULL)
+    if (.Platform$OS.type == "windows") {
+      tryCatch(
+        stop_mccv_cluster(),
+        error = function(e) showNotification(
+          paste("Could not stop MCCV worker cluster:", conditionMessage(e)),
+          type = "error", duration = 10
+        )
+      )
+    } else {
+      # Terminate the forked fold workers still running on their cores.
+      for (job in mc$running) {
+        pid <- tryCatch(job$pid, error = function(e) NULL)
+        if (!is.null(pid)) {
+          tryCatch(tools::pskill(pid, tools::SIGKILL), error = function(e) NULL)
+        }
       }
-    }
-    # Reap any now-dead workers so no zombies linger.
-    if (length(mc$running) > 0) {
-      tryCatch(parallel::mccollect(mc$running, wait = FALSE), error = function(e) NULL)
+      # Reap any now-dead workers so no zombies linger.
+      if (length(mc$running) > 0) {
+        tryCatch(parallel::mccollect(mc$running, wait = FALSE), error = function(e) NULL)
+      }
     }
 
     n_done <- mc$done
@@ -4457,7 +4490,12 @@ server <- function(input, output, session) {
                                  rv$score_summary$classifier))
         gsm_write_csv_zip(tbls, file, prefix = prefix)
       }
-    )
+    }, error = function(e) {
+      showNotification(paste("❌ Export failed:", conditionMessage(e)),
+                       type = "error", duration = 12)
+      # Write a small note so the download isn't an empty/corrupt file.
+      writeLines(paste("Export failed:", conditionMessage(e)), file)
+    })
   }
 
   output$dl_xlsx <- downloadHandler(
@@ -4755,6 +4793,7 @@ server <- function(input, output, session) {
     }
     if (is.null(path) || !nzchar(path) || !file.exists(path)) {
       return(showNotification("❌ Expression file not found.", type = "error", duration = 8))
+    }
     t0_data <- Sys.time()
     tryCatch({
       ed <- withProgress(message = "Loading expression…", value = 0.4,
@@ -4802,7 +4841,13 @@ server <- function(input, output, session) {
         compute_grouping("file", file = input$g_file_upload$datapath,
                          format = input$g_file_format)
       }
-      rv$g_file <- list(groups = groups)
+      grouping_file <- if (src == "example") {
+        selected <- input$g_file_example %||% ""
+        if (identical(selected, "__toy__")) "test_groups.csv" else basename(selected)
+      } else {
+        basename(input$g_file_upload$name)
+      }
+      rv$g_file <- list(groups = groups, file = grouping_file)
       elapsed_gload <- as.numeric(difftime(Sys.time(), t0_gload, units = "secs"))
       timings_cur <- rv$timings %||% list()
       timings_cur$grouping_load <- elapsed_gload
@@ -5820,55 +5865,6 @@ server <- function(input, output, session) {
           )
         )
         return()
-      }
-      # Restore all reactive values
-      rv$expr_data        <- sess$expr_data
-      rv$groups           <- sess$groups
-      rv$dataset          <- sess$dataset
-      rv$dataset_name     <- sess$dataset_name
-      rv$loaded           <- sess$loaded %||% FALSE
-      rv$collapse_result  <- sess$collapse_result
-      rv$collapsed        <- sess$collapsed %||% FALSE
-      rv$time_collapse    <- sess$time_collapse
-      rv$prescore_groups  <- sess$prescore_groups
-      rv$prescore_scores  <- sess$prescore_scores
-      rv$prescore_nkeep   <- sess$prescore_nkeep
-      rv$prescored        <- sess$prescored %||% FALSE
-      rv$train_idx        <- sess$train_idx
-      rv$time_prescore    <- sess$time_prescore
-      rv$score_results    <- sess$score_results
-      rv$final_model      <- sess$final_model
-      rv$accumulative     <- sess$accumulative
-      rv$mccv_results     <- sess$mccv_results
-      rv$scored           <- sess$scored %||% FALSE
-      rv$score_summary    <- sess$score_summary
-      rv$time_score       <- sess$time_score
-      rv$timings          <- sess$timings %||% list()
-      rv$detect           <- sess$detect
-      rv$permtest         <- sess$permtest
-      rv$mccv_group_summary <- sess$mccv_group_summary
-      # Restore UI settings
-      s <- sess$settings
-      if (!is.null(s)) {
-        if (!is.null(s$score_method))      updateRadioButtons(session, "score_method", selected = s$score_method)
-        if (!is.null(s$run_mccv_mode))     updateCheckboxInput(session, "run_mccv_mode", value = s$run_mccv_mode)
-        if (!is.null(s$mccv_iterations))   updateNumericInput(session, "mccv_iterations", value = s$mccv_iterations)
-        if (!is.null(s$model_method))      updateSelectInput(session, "model_method", selected = s$model_method)
-        if (!is.null(s$mccv_train_ratio))  updateSliderInput(session, "mccv_train_ratio", value = s$mccv_train_ratio)
-        if (!is.null(s$score_scope))       updateRadioButtons(session, "score_scope", selected = s$score_scope)
-        if (!is.null(s$n_top_groups))      updateNumericInput(session, "n_top_groups", value = s$n_top_groups)
-        if (!is.null(s$score_seed))        updateNumericInput(session, "score_seed", value = s$score_seed)
-        if (!is.null(s$normalize))         updateCheckboxInput(session, "normalize", value = s$normalize)
-        if (!is.null(s$detect_mode))       updateRadioButtons(session, "detect_mode", selected = s$detect_mode)
-        if (!is.null(s$detect_top_genes))  updateNumericInput(session, "detect_top_genes", value = s$detect_top_genes)
-        if (!is.null(s$detect_min_freq))   updateNumericInput(session, "detect_min_freq", value = s$detect_min_freq)
-        if (!is.null(s$detect_resolution)) updateNumericInput(session, "detect_resolution", value = s$detect_resolution)
-        if (!is.null(s$detect_nboot))      updateNumericInput(session, "detect_nboot", value = s$detect_nboot)
-      }
-      # Update Discover module picker if detection results exist
-      if (!is.null(sess$detect) && !is.null(sess$detect$modules)) {
-        updateSelectInput(session, "detect_module_pick",
-                          choices = sess$detect$modules$Module)
       }
     )
   })
